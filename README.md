@@ -123,16 +123,56 @@ NOTICE はクエリを実行したクライアント本人に届く。値が漏�
 
 ## 仕組み（PostgreSQL 18 のソース）
 
-- `src/backend/optimizer/README`（security_level の節）
-  - RLS のポリシーの条件は `security_level = 0`、クエリに書いた条件（結合条件を含む）はそれより 1 つ上。
-  - レベルの高い条件は低い条件より後に評価する。ただし LEAKPROOF の条件は例外。
-  - Scan ノードは、LEAKPROOF でないレベルの高い条件をインデックスの条件など先に評価する位置に選んではいけない。
-- `src/backend/optimizer/util/restrictinfo.c` `restriction_is_securely_promotable()`
-  - `security_level` がそのテーブルの最小レベル以下、または LEAKPROOF なら先に評価してよい。
-  - `indxpath.c` `match_clause_to_index()` がインデックスの条件にする前にこれを確かめる（結合条件も同じ経路）。
-- `src/backend/optimizer/util/clauses.c` `contain_leaked_vars_walker()`
-  - 非 LEAKPROOF の関数呼び出しの下に **列（Var）があるとき** だけ「漏らしうる」と判定する。
-  - そのため `title = lower('TITLE-42')` や `created_at > now() - interval '1 day'` のように、非 LEAKPROOF の関数が定数にしか掛かっていなければ影響しない。
+方針は `src/backend/optimizer/README` の security_level の節にある。RLS のポリシーの条件は `security_level = 0`、
+クエリに書いた条件（結合条件を含む）はそれより 1 つ上で、レベルの高い条件は低い条件より後に評価する。ただし LEAKPROOF の条件は例外。
+これを次の 3 か所で実装している（パスは `src/backend/optimizer/` から）。
+
+### 1: 条件ごとに LEAKPROOF かを判定する — `util/restrictinfo.c`
+
+条件（`RestrictInfo`）を作るときに `leakproof` を決める。
+
+```c
+if (security_level > 0)
+    restrictinfo->leakproof = !contain_leaked_vars((Node *) clause);
+else
+    restrictinfo->leakproof = false;   /* really, "don't know" */
+```
+
+- レベル 0（ポリシーの条件）は後回しにされることがないので判定しない。
+- `contain_leaked_vars()`（`util/clauses.c`）は、非 LEAKPROOF の関数呼び出しの下に **列（Var）があるとき** だけ「漏らしうる」と判定する。
+  そのため `title = lower('TITLE-42')` や `created_at > now() - interval '1 day'` のように、非 LEAKPROOF の関数が定数にしか掛かっていなければ影響しない。
+
+### 2: インデックスの条件にしてよいか — `util/restrictinfo.c` `restriction_is_securely_promotable()`
+
+```c
+if (restrictinfo->security_level <= rel->baserestrict_min_security ||
+    restrictinfo->leakproof)
+    return true;
+```
+
+- `path/indxpath.c` の `match_clause_to_index()` が、条件をインデックスの条件にする前にこれを確かめ、`false` なら使わない。結合条件も同じ経路。
+- 01・02・04 で計画が変わったのはここ。コストの制限はないので、コストの高い LEAKPROOF 関数でもインデックスの条件には使える。
+
+### 3: Filter に残った条件の並び順 — `plan/createplan.c` `order_qual_clauses()`
+
+`(security_level, cost)` の昇順に、安定な挿入ソートで並べる。
+
+```c
+if (rinfo->leakproof && items[i].cost < 10 * cpu_operator_cost)
+    items[i].security_level = 0;
+else
+    items[i].security_level = rinfo->security_level;
+...
+if (newitem.security_level > olditem->security_level ||
+    (newitem.security_level == olditem->security_level &&
+     newitem.cost >= olditem->cost))
+    break;
+```
+
+- ポリシーの条件（レベル 0）がクエリの条件（レベル 1）より前に来る。
+- LEAKPROOF で、かつコストが `cpu_operator_cost` の 10 倍未満（既定 0.0025 × 10 = 0.025 未満）の条件はレベル 0 として扱われ、ポリシーの条件とコストで比べられる。
+- 同じレベルの中ではコストの安い順。同じなら元の順序を保つ。
+- 03 で `notice_row` に `COST 0.001` を付けたのはこの制限のため。PL/pgSQL 関数の既定コスト 100 のままだと、LEAKPROOF でもレベル 1 のまま扱われ、ポリシーの後ろに並ぶ。
 
 ## 関数が LEAKPROOF かどうかの調べ方
 
