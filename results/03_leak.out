@@ -1,0 +1,79 @@
+-- case: cases/03_leak.sql
+-- image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+SET app.tenant_id = '42';
+CREATE FUNCTION notice_row(tenant int, title text) RETURNS boolean
+LANGUAGE plpgsql COST 0.001 AS $$
+BEGIN
+  RAISE NOTICE 'notice_row: tenant_id=%, title=%', tenant, title;
+  RETURN true;
+END $$;
+=== 1. notice_row は非 LEAKPROOF
+SELECT proleakproof FROM pg_proc WHERE oid = 'notice_row(int,text)'::regprocedure;
+ proleakproof 
+--------------
+ f
+(1 row)
+
+SET ROLE app_user;
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ app_user     | f
+(1 row)
+
+EXPLAIN (COSTS OFF)
+SELECT id, tenant_id, title FROM docs WHERE id BETWEEN 40 AND 45 AND notice_row(tenant_id, title);
+                                                  QUERY PLAN                                                  
+--------------------------------------------------------------------------------------------------------------
+ Index Scan using docs_pkey on docs
+   Index Cond: ((id >= 40) AND (id <= 45))
+   Filter: ((tenant_id = (current_setting('app.tenant_id'::text))::integer) AND notice_row(tenant_id, title))
+(3 rows)
+
+SELECT id, tenant_id, title FROM docs WHERE id BETWEEN 40 AND 45 AND notice_row(tenant_id, title);
+NOTICE:  notice_row: tenant_id=42, title=title-42
+ id | tenant_id |  title   
+----+-----------+----------
+ 42 |        42 | title-42
+(1 row)
+
+RESET ROLE;
+=== 2. notice_row を LEAKPROOF にした（トランザクション内）
+BEGIN;
+ALTER FUNCTION notice_row(int, text) LEAKPROOF;
+SELECT proleakproof FROM pg_proc WHERE oid = 'notice_row(int,text)'::regprocedure;
+ proleakproof 
+--------------
+ t
+(1 row)
+
+SET ROLE app_user;
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ app_user     | f
+(1 row)
+
+EXPLAIN (COSTS OFF)
+SELECT id, tenant_id, title FROM docs WHERE id BETWEEN 40 AND 45 AND notice_row(tenant_id, title);
+                                                  QUERY PLAN                                                  
+--------------------------------------------------------------------------------------------------------------
+ Index Scan using docs_pkey on docs
+   Index Cond: ((id >= 40) AND (id <= 45))
+   Filter: (notice_row(tenant_id, title) AND (tenant_id = (current_setting('app.tenant_id'::text))::integer))
+(3 rows)
+
+SELECT id, tenant_id, title FROM docs WHERE id BETWEEN 40 AND 45 AND notice_row(tenant_id, title);
+NOTICE:  notice_row: tenant_id=40, title=title-40
+NOTICE:  notice_row: tenant_id=41, title=title-41
+NOTICE:  notice_row: tenant_id=42, title=title-42
+NOTICE:  notice_row: tenant_id=43, title=title-43
+NOTICE:  notice_row: tenant_id=44, title=title-44
+NOTICE:  notice_row: tenant_id=45, title=title-45
+ id | tenant_id |  title   
+----+-----------+----------
+ 42 |        42 | title-42
+(1 row)
+
+ROLLBACK;

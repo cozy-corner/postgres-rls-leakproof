@@ -1,0 +1,73 @@
+-- case: cases/01_basic.sql
+-- image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+SET app.tenant_id = '42';
+SELECT p.oid::regprocedure, p.proleakproof
+FROM pg_proc p
+WHERE p.oid IN ('texteq(text,text)'::regprocedure, 'lower(text)'::regprocedure);
+        oid        | proleakproof 
+-------------------+--------------
+ texteq(text,text) | t
+ lower(text)       | f
+(2 rows)
+
+=== 1. postgres / title =
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ postgres     | t
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT id FROM docs WHERE title = 'title-42';
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Index Scan using docs_title_idx on docs (actual rows=1.00 loops=1)
+   Index Cond: (title = 'title-42'::text)
+   Index Searches: 1
+(3 rows)
+
+=== 2. postgres / lower(title) =
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT id FROM docs WHERE lower(title) = 'title-42';
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Index Scan using docs_lower_title_idx on docs (actual rows=1.00 loops=1)
+   Index Cond: (lower(title) = 'title-42'::text)
+   Index Searches: 1
+(3 rows)
+
+SET ROLE app_user;
+=== 3. app_user / title =
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ app_user     | f
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT id FROM docs WHERE title = 'title-42';
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Index Scan using docs_title_idx on docs (actual rows=1.00 loops=1)
+   Index Cond: (title = 'title-42'::text)
+   Filter: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+   Index Searches: 1
+(4 rows)
+
+=== 4. app_user / lower(title) =
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT id FROM docs WHERE lower(title) = 'title-42';
+                                     QUERY PLAN                                      
+-------------------------------------------------------------------------------------
+ Bitmap Heap Scan on docs (actual rows=1.00 loops=1)
+   Recheck Cond: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+   Filter: (lower(title) = 'title-42'::text)
+   Rows Removed by Filter: 9999
+   Heap Blocks: exact=7255
+   ->  Bitmap Index Scan on docs_tenant_idx (actual rows=10000.00 loops=1)
+         Index Cond: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+         Index Searches: 1
+(8 rows)
+
+RESET ROLE;

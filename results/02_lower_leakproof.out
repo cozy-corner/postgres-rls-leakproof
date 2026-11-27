@@ -1,0 +1,67 @@
+-- case: cases/02_lower_leakproof.sql
+-- image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+SET app.tenant_id = '42';
+=== 1. 変更前: lower は非 LEAKPROOF
+SELECT proleakproof FROM pg_proc WHERE oid = 'lower(text)'::regprocedure;
+ proleakproof 
+--------------
+ f
+(1 row)
+
+SET ROLE app_user;
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ app_user     | f
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT id FROM docs WHERE lower(title) = 'title-42';
+                                     QUERY PLAN                                      
+-------------------------------------------------------------------------------------
+ Bitmap Heap Scan on docs (actual rows=1.00 loops=1)
+   Recheck Cond: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+   Filter: (lower(title) = 'title-42'::text)
+   Rows Removed by Filter: 9999
+   Heap Blocks: exact=7255
+   ->  Bitmap Index Scan on docs_tenant_idx (actual rows=10000.00 loops=1)
+         Index Cond: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+         Index Searches: 1
+(8 rows)
+
+RESET ROLE;
+=== 2. 変更後: lower だけ LEAKPROOF（トランザクション内）
+BEGIN;
+ALTER FUNCTION lower(text) LEAKPROOF;
+SELECT proleakproof FROM pg_proc WHERE oid = 'lower(text)'::regprocedure;
+ proleakproof 
+--------------
+ t
+(1 row)
+
+SET ROLE app_user;
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ app_user     | f
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT id FROM docs WHERE lower(title) = 'title-42';
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Index Scan using docs_lower_title_idx on docs (actual rows=1.00 loops=1)
+   Index Cond: (lower(title) = 'title-42'::text)
+   Filter: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+   Index Searches: 1
+(4 rows)
+
+ROLLBACK;
+=== 3. ROLLBACK 後: lower が非 LEAKPROOF に戻っている
+SELECT current_user, proleakproof FROM pg_proc WHERE oid = 'lower(text)'::regprocedure;
+ current_user | proleakproof 
+--------------+--------------
+ postgres     | f
+(1 row)
+

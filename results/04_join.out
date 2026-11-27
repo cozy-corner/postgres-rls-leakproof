@@ -1,0 +1,149 @@
+-- case: cases/04_join.sql
+-- image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+SET app.tenant_id = '42';
+CREATE TABLE users (
+  id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  tenant_id int  NOT NULL,
+  email     text NOT NULL
+);
+INSERT INTO users (tenant_id, email)
+SELECT g % 100, 'user' || g || '@example.com'
+FROM generate_series(1, 100000) g;
+CREATE INDEX users_tenant_idx      ON users (tenant_id);
+CREATE INDEX users_email_idx       ON users (email);
+CREATE INDEX users_lower_email_idx ON users (lower(email));
+ANALYZE users;
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON users
+  USING (tenant_id = current_setting('app.tenant_id')::int);
+GRANT SELECT ON users TO app_user;
+CREATE TABLE invitations (
+  id    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  email text NOT NULL
+);
+INSERT INTO invitations (email)
+VALUES ('user42@example.com'), ('user142@example.com'), ('user7@example.com');
+ANALYZE invitations;
+GRANT SELECT ON invitations TO app_user;
+SELECT p.oid::regprocedure, p.proleakproof
+FROM pg_proc p
+WHERE p.oid IN ('texteq(text,text)'::regprocedure, 'lower(text)'::regprocedure);
+        oid        | proleakproof 
+-------------------+--------------
+ texteq(text,text) | t
+ lower(text)       | f
+(2 rows)
+
+=== 1. postgres / users.email = invitations.email
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ postgres     | t
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT users.id FROM invitations JOIN users ON users.email = invitations.email;
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
+ Nested Loop (actual rows=3.00 loops=1)
+   ->  Seq Scan on invitations (actual rows=3.00 loops=1)
+   ->  Index Scan using users_email_idx on users (actual rows=1.00 loops=3)
+         Index Cond: (email = invitations.email)
+         Index Searches: 3
+(5 rows)
+
+=== 2. postgres / lower(users.email) = invitations.email
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ postgres     | t
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT users.id FROM invitations JOIN users ON lower(users.email) = invitations.email;
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Nested Loop (actual rows=3.00 loops=1)
+   ->  Seq Scan on invitations (actual rows=3.00 loops=1)
+   ->  Index Scan using users_lower_email_idx on users (actual rows=1.00 loops=3)
+         Index Cond: (lower(email) = invitations.email)
+         Index Searches: 3
+(5 rows)
+
+SET ROLE app_user;
+=== 3. app_user / users.email = invitations.email
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ app_user     | f
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT users.id FROM invitations JOIN users ON users.email = invitations.email;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Nested Loop (actual rows=2.00 loops=1)
+   ->  Seq Scan on invitations (actual rows=3.00 loops=1)
+   ->  Index Scan using users_email_idx on users (actual rows=0.67 loops=3)
+         Index Cond: (email = invitations.email)
+         Filter: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+         Rows Removed by Filter: 0
+         Index Searches: 3
+(7 rows)
+
+=== 4. app_user / lower(users.email) = invitations.email
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ app_user     | f
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT users.id FROM invitations JOIN users ON lower(users.email) = invitations.email;
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ Hash Join (actual rows=2.00 loops=1)
+   Hash Cond: (lower(users.email) = invitations.email)
+   ->  Bitmap Heap Scan on users (actual rows=1000.00 loops=1)
+         Recheck Cond: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+         Heap Blocks: exact=832
+         ->  Bitmap Index Scan on users_tenant_idx (actual rows=1000.00 loops=1)
+               Index Cond: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+               Index Searches: 1
+   ->  Hash (actual rows=3.00 loops=1)
+         Buckets: 1024  Batches: 1  Memory Usage: 9kB
+         ->  Seq Scan on invitations (actual rows=3.00 loops=1)
+(11 rows)
+
+RESET ROLE;
+=== 5. app_user / lower(users.email) = invitations.email / lower だけ LEAKPROOF（トランザクション内）
+BEGIN;
+ALTER FUNCTION lower(text) LEAKPROOF;
+SELECT proleakproof FROM pg_proc WHERE oid = 'lower(text)'::regprocedure;
+ proleakproof 
+--------------
+ t
+(1 row)
+
+SET ROLE app_user;
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ app_user     | f
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT users.id FROM invitations JOIN users ON lower(users.email) = invitations.email;
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Nested Loop (actual rows=2.00 loops=1)
+   ->  Seq Scan on invitations (actual rows=3.00 loops=1)
+   ->  Index Scan using users_lower_email_idx on users (actual rows=0.67 loops=3)
+         Index Cond: (lower(email) = invitations.email)
+         Filter: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+         Rows Removed by Filter: 0
+         Index Searches: 3
+(7 rows)
+
+ROLLBACK;

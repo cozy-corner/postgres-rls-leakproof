@@ -1,0 +1,205 @@
+-- case: cases/05_clauses.sql
+-- image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+SET app.tenant_id = '42';
+=== 1. SELECT 句 / app_user
+SET ROLE app_user;
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ app_user     | f
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT id, lower(title) FROM docs WHERE title = 'title-42';
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Index Scan using docs_title_idx on docs (actual rows=1.00 loops=1)
+   Index Cond: (title = 'title-42'::text)
+   Filter: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+   Index Searches: 1
+(4 rows)
+
+RESET ROLE;
+=== 2. ORDER BY / postgres
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ postgres     | t
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT id FROM docs ORDER BY lower(title) LIMIT 5;
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Limit (actual rows=5.00 loops=1)
+   ->  Index Scan using docs_lower_title_idx on docs (actual rows=5.00 loops=1)
+         Index Searches: 1
+(3 rows)
+
+=== 3. ORDER BY / app_user
+SET ROLE app_user;
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ app_user     | f
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT id FROM docs ORDER BY lower(title) LIMIT 5;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Limit (actual rows=5.00 loops=1)
+   ->  Index Scan using docs_lower_title_idx on docs (actual rows=5.00 loops=1)
+         Filter: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+         Rows Removed by Filter: 467
+         Index Searches: 1
+(5 rows)
+
+RESET ROLE;
+=== 4. HAVING（集計関数なし）/ postgres
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ postgres     | t
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT title, count(*) FROM docs GROUP BY title HAVING lower(title) = 'title-42';
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
+ GroupAggregate (actual rows=1.00 loops=1)
+   Group Key: title
+   ->  Sort (actual rows=1.00 loops=1)
+         Sort Key: title
+         Sort Method: quicksort  Memory: 25kB
+         ->  Index Scan using docs_lower_title_idx on docs (actual rows=1.00 loops=1)
+               Index Cond: (lower(title) = 'title-42'::text)
+               Index Searches: 1
+(8 rows)
+
+=== 5. HAVING（集計関数なし）/ app_user
+SET ROLE app_user;
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ app_user     | f
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT title, count(*) FROM docs GROUP BY title HAVING lower(title) = 'title-42';
+                                           QUERY PLAN                                            
+-------------------------------------------------------------------------------------------------
+ GroupAggregate (actual rows=1.00 loops=1)
+   Group Key: title
+   ->  Sort (actual rows=1.00 loops=1)
+         Sort Key: title
+         Sort Method: quicksort  Memory: 25kB
+         ->  Bitmap Heap Scan on docs (actual rows=1.00 loops=1)
+               Recheck Cond: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+               Filter: (lower(title) = 'title-42'::text)
+               Rows Removed by Filter: 9999
+               Heap Blocks: exact=7255
+               ->  Bitmap Index Scan on docs_tenant_idx (actual rows=10000.00 loops=1)
+                     Index Cond: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+                     Index Searches: 1
+(13 rows)
+
+=== 6. HAVING（集計関数あり）/ app_user
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ app_user     | f
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT tenant_id, count(*) FROM docs GROUP BY tenant_id HAVING count(*) > 1;
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ GroupAggregate (actual rows=1.00 loops=1)
+   Filter: (count(*) > 1)
+   ->  Bitmap Heap Scan on docs (actual rows=10000.00 loops=1)
+         Recheck Cond: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+         Heap Blocks: exact=7255
+         ->  Bitmap Index Scan on docs_tenant_idx (actual rows=10000.00 loops=1)
+               Index Cond: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+               Index Searches: 1
+(8 rows)
+
+=== 7. window 関数 / app_user
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ app_user     | f
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT id, row_number() OVER (ORDER BY lower(title)) FROM docs WHERE title = 'title-42';
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ WindowAgg (actual rows=1.00 loops=1)
+   Window: w1 AS (ORDER BY (lower(title)) ROWS UNBOUNDED PRECEDING)
+   Storage: Memory  Maximum Storage: 17kB
+   ->  Sort (actual rows=1.00 loops=1)
+         Sort Key: (lower(title))
+         Sort Method: quicksort  Memory: 25kB
+         ->  Index Scan using docs_title_idx on docs (actual rows=1.00 loops=1)
+               Index Cond: (title = 'title-42'::text)
+               Filter: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+               Index Searches: 1
+(10 rows)
+
+RESET ROLE;
+=== 8. window 関数のサブクエリの外側の条件 / postgres
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ postgres     | t
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT * FROM (SELECT id, title, count(*) OVER (PARTITION BY title) AS n FROM docs) s
+WHERE lower(title) = 'title-42';
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
+ WindowAgg (actual rows=1.00 loops=1)
+   Window: w1 AS (PARTITION BY docs.title)
+   Storage: Memory  Maximum Storage: 17kB
+   ->  Sort (actual rows=1.00 loops=1)
+         Sort Key: docs.title
+         Sort Method: quicksort  Memory: 25kB
+         ->  Index Scan using docs_lower_title_idx on docs (actual rows=1.00 loops=1)
+               Index Cond: (lower(title) = 'title-42'::text)
+               Index Searches: 1
+(9 rows)
+
+=== 9. window 関数のサブクエリの外側の条件 / app_user
+SET ROLE app_user;
+SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+ current_user | rolbypassrls 
+--------------+--------------
+ app_user     | f
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT * FROM (SELECT id, title, count(*) OVER (PARTITION BY title) AS n FROM docs) s
+WHERE lower(title) = 'title-42';
+                                           QUERY PLAN                                            
+-------------------------------------------------------------------------------------------------
+ WindowAgg (actual rows=1.00 loops=1)
+   Window: w1 AS (PARTITION BY docs.title)
+   Storage: Memory  Maximum Storage: 17kB
+   ->  Sort (actual rows=1.00 loops=1)
+         Sort Key: docs.title
+         Sort Method: quicksort  Memory: 25kB
+         ->  Bitmap Heap Scan on docs (actual rows=1.00 loops=1)
+               Recheck Cond: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+               Filter: (lower(title) = 'title-42'::text)
+               Rows Removed by Filter: 9999
+               Heap Blocks: exact=7255
+               ->  Bitmap Index Scan on docs_tenant_idx (actual rows=10000.00 loops=1)
+                     Index Cond: (tenant_id = (current_setting('app.tenant_id'::text))::integer)
+                     Index Searches: 1
+(14 rows)
+
+RESET ROLE;
